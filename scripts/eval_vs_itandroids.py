@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Evaluate a saved policy against the ITAndroids strategy (``vss_fast``).
 
+The agent is stepped at ``--agent-ratio`` x the policy rate (default 6 = 60 Hz for a 10 Hz
+policy), with blue's action held between its steps. ITAndroids is tuned for a fast loop; at
+the policy rate it is crippled and results are misleading. The env runs at the agent rate
+with 1/ratio of the physics substeps (physics rate unchanged), and blue's Brandao history
+is advanced once per policy step here.
+
 Runs ``--num-envs`` matches in parallel: physics and the blue policy are
 batched in JAX, the yellow ITAndroids agents run in one process each.
 Results (plus the simulator version and physics settings) are written as JSON
@@ -37,11 +43,17 @@ def main() -> None:
     parser.add_argument("--generation", type=int, help="Snapshot generation; default latest.")
     parser.add_argument("--matches", type=int, default=32)
     parser.add_argument("--num-envs", type=int, default=16, help="Parallel matches / agent processes.")
+    parser.add_argument("--record-positions", default=None,
+                        help="Write blue/yellow robot and ball positions after every policy step to this .npz.")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--seconds", type=float, help="Override match length (default: experiment's).")
     parser.add_argument("--vss-root", required=True, help="Path to the itandroids-vss checkout.")
     parser.add_argument("--vss-build", help="Directory holding vss_fast*.so (default: <vss-root>/fast/build).")
     parser.add_argument("--strategy", default="EXTREME_OFFENSIVE")
+    parser.add_argument(
+        "--agent-ratio", type=int, default=6,
+        help="ITAndroids steps per policy step (default 6 = 60 Hz for a 10 Hz policy; 1 = old behavior).",
+    )
     parser.add_argument("--out-dir", default=str(REPO / "results" / "itandroids"))
     args = parser.parse_args()
 
@@ -52,8 +64,14 @@ def main() -> None:
 
     from vsss_sim import config as sim_config
     from vsss_sim.agents.itandroids import ITAndroidsPool, vss_fast_factory
-    from vsss_sim.envs.brandao_observation import OBSERVATION_SIZE as BRANDAO_OBS
+    from vsss_sim.envs.brandao_observation import (
+        OBSERVATION_SIZE as BRANDAO_OBS,
+        advance_history,
+        build_agent_features,
+        flatten_history,
+    )
     from vsss_sim.envs.jumanji import VSSJumanjiEnv
+    from vsss_sim.envs.match_referee import MatchPhase
     from vsss_sim.rl.evaluate import _summary
     from vsss_sim.rl.ppo import create_policy_model, deterministic_policy_action
     from vsss_sim.rl.self_play import ExperimentConfig, SnapshotArchive
@@ -63,16 +81,22 @@ def main() -> None:
     cfg = ExperimentConfig.from_json(xp)
 
     seconds = cfg.evaluation_seconds if args.seconds is None else args.seconds
-    horizon = int(round(seconds * cfg.control_rate_hz))
+    horizon = int(round(seconds * cfg.control_rate_hz))  # policy steps
+    ratio = args.agent_ratio
+    if ratio < 1 or cfg.physics_substeps % ratio:
+        parser.error("--agent-ratio must be a positive divisor of the experiment's physics_substeps")
+    if cfg.policy_architecture not in ("brandao_shared", "brandao_sets"):
+        parser.error("only Brandao policies are supported (history is advanced here)")
+    entity_ordered = cfg.policy_architecture == "brandao_sets"
     env = VSSJumanjiEnv(
         opponent_policy="stationary",
-        max_episode_steps=horizon,
+        max_episode_steps=horizon * ratio,
         init_mode=cfg.init_mode,
         terminate_on_goal=False,
         reward_profile=cfg.reward_profile,
         policy_architecture=cfg.policy_architecture,
-        control_rate_hz=cfg.control_rate_hz,
-        physics_substeps=cfg.physics_substeps,
+        control_rate_hz=cfg.control_rate_hz * ratio,
+        physics_substeps=cfg.physics_substeps // ratio,
         referee_mode=cfg.referee_mode,
     )
     model = create_policy_model(cfg.policy_architecture, cfg.hidden_sizes)
@@ -97,32 +121,57 @@ def main() -> None:
         )(obs)
     )
     step = jax.jit(jax.vmap(lambda s, a, y: env.step(s, a, opponent_action=y)))
+    blue_obs = jax.jit(jax.vmap(lambda h: flatten_history(h, sim_config.TEAM_BLUE)))
+
+    @jax.jit
+    def advance(history, simulation, previous, remaining, key):
+        keys = jax.random.split(key, batch)
+        features = jax.vmap(
+            lambda sim, prev, kk: build_agent_features(
+                sim, prev, remaining, kk, entity_ordered_actions=entity_ordered)
+        )(simulation, previous, keys)
+        return jax.vmap(lambda h, f: advance_history(h, f, jnp.asarray(True)))(history, features)
 
     build = args.vss_build or str(Path(args.vss_root) / "fast" / "build")
     factory = vss_fast_factory(
         str(Path(args.vss_root).resolve()), str(Path(build).resolve()),
-        strategy=args.strategy, dt=1.0 / cfg.control_rate_hz,
+        strategy=args.strategy, dt=1.0 / (cfg.control_rate_hz * ratio),
     )
     records: list[dict] = []
+    trace: list = []
     started = time.time()
     rounds = -(-args.matches // batch)
     with ITAndroidsPool(batch, factory) as pool:
         for round_index in range(rounds):
             seeds = args.seed + round_index * batch + np.arange(batch, dtype=np.uint32)
-            states, timesteps = reset(jax.vmap(jax.random.PRNGKey)(jnp.asarray(seeds)))
-            observation = timesteps.observation
+            states, _ = reset(jax.vmap(jax.random.PRNGKey)(jnp.asarray(seeds)))
+            history = states.observation_history
             pool.reset()
             previous_score = np.asarray(states.simulation.score)
-            for _ in range(horizon):
-                sim = states.simulation
-                yellow = pool.step(np.asarray(sim.robots), np.asarray(sim.ball))
-                states, timesteps = step(states, blue_policy(observation), jnp.asarray(yellow))
-                observation = timesteps.observation
-                score = np.asarray(states.simulation.score)
-                scored = (score != previous_score).any(axis=-1)
-                if scored.any():
-                    pool.reset(scored)  # coaches are rebuilt for the new kickoff
-                previous_score = score
+            base_key = jax.random.PRNGKey(args.seed + round_index)
+            for n in range(horizon):
+                blue = blue_policy(blue_obs(history))
+                stopped = states.referee_state.phase == MatchPhase.STOPPED
+                for _ in range(ratio):
+                    sim = states.simulation
+                    yellow = pool.step(np.asarray(sim.robots), np.asarray(sim.ball))
+                    states, _ = step(states, blue, jnp.asarray(yellow))
+                    score = np.asarray(states.simulation.score)
+                    scored = (score != previous_score).any(axis=-1)
+                    if scored.any():
+                        pool.reset(scored)  # coaches are rebuilt for the new kickoff
+                    previous_score = score
+                if args.record_positions:
+                    robots_now = np.asarray(states.simulation.robots)
+                    trace.append((robots_now[:, sim_config.TEAM_BLUE, :, :2].astype(np.float32),
+                                  robots_now[:, sim_config.TEAM_YELLOW, :, :2].astype(np.float32),
+                                  np.asarray(states.simulation.ball)[:, :2].astype(np.float32)))
+                previous = jnp.stack([blue, jnp.asarray(yellow)], axis=1)
+                previous = jnp.where(stopped[:, None, None, None], 0.0, previous)
+                history = advance(
+                    history, states.simulation, previous,
+                    jnp.float32(1.0 - (n + 1) / horizon), jax.random.fold_in(base_key, n),
+                )
             final = np.asarray(states.simulation.score, dtype=np.int32)
             for offset, row in enumerate(final):
                 if len(records) < args.matches:
@@ -154,12 +203,22 @@ def main() -> None:
             "jax_devices": [str(d) for d in jax.devices()],
             "agent_robot_params": robot_params,
             "num_envs": batch,
+            "agent_ratio": ratio,
+            "agent_hz": cfg.control_rate_hz * ratio,
             "wall_seconds": time.time() - started,
         },
     }
+    if args.record_positions and trace:
+        Path(args.record_positions).parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            args.record_positions,
+            blue=np.stack([x[0] for x in trace]), yellow=np.stack([x[1] for x in trace]),
+            ball=np.stack([x[2] for x in trace]), generation=generation,
+            control_rate_hz=cfg.control_rate_hz, seeds=seeds,
+        )
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / f"{cfg.experiment_name}_g{generation}_seed{args.seed}.json"
+    target = out_dir / f"{cfg.experiment_name}_g{generation}_agent{round(cfg.control_rate_hz * ratio)}hz_seed{args.seed}.json"
     if target.exists():
         raise FileExistsError(f"refusing to overwrite {target}")
     target.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
