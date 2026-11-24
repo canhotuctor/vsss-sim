@@ -26,6 +26,21 @@ runs are a pair that differs only in opponent selection (and seed).
 configs (the 3000-generation runs used neither augmentation nor the simplified referee). If the saved
 configs are wrong, the thesis text in Chapters 4, 5 and 6 and Table 6.1 has to change back.
 
+**Re-evaluation (2026-11-23): the thesis now uses `partial-results/itandroids-fair/`.** Same policies, generations,
+match counts and seeds as the older `itandroids*/` folders, but (a) the ITAndroids wheel commands are converted so the
+simulated robot realizes the agent's intended linear *and* angular velocity (`ITAndroidsPool(match_geometry=True)`;
+the agent assumes 20 mm wheels 80 mm apart, the simulated robot has 26 mm / 53 mm, and the old radius-only conversion
+made it turn ~1.5x too fast), and (b) the learned policy observes the exact state (`--no-policy-noise`, default), as
+ITAndroids does. Main changes: long runs final 70W/23D/35L (+0.95) promotion and 93W/17D/18L (+1.99) random history;
+short runs pooled -4.00 (rho=0) and -4.44 (rho=0.25); curriculum difference -0.44 [-1.90, +1.01], p = 0.69.
+The numbers in section 3 below are from the older folders.
+
+**Forgetting / generalization test (2026-11-23):** `partial-results/history-cross/long_runs_g0-9000_m64.json`
+(`scripts/eval_history_cross.py`): final policy of each long run vs snapshots 0, 1000, ..., 9000 of its own run and of
+the other run, 64 matches each (2560 matches, ~9 min on CPU). No forgetting in either run; the final promotion policy
+beats every random-history snapshot (97% wins), while the final random-history policy loses to promotion snapshots
+6000/7000/9000 (-0.7/-1.9/-1.5). Plotted by `tg_ITA/scripts/make_results.py` as `Cap6/figs/history_cross.pdf`.
+
 ## 2. What data exists for each experiment
 
 | Data | replay0 | replay25 | long_symfull | long_randhist |

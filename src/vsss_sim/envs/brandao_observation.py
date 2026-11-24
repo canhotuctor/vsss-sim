@@ -23,12 +23,14 @@ def build_agent_features(
     time_remaining: jax.Array,
     noise_key: jax.Array,
     entity_ordered_actions: bool = False,
+    noise_scale: float = 1.0,
 ) -> jax.Array:
     """Return ``[team, robot, 53]`` paper-style features for both teams.
 
     Positions are field-centered and normalized per axis. Each team gets its
     own attacking direction, while robot wheel commands remain robot-local.
-    The paper's stated camera noise is applied to position and heading reads.
+    The paper's stated camera noise is applied to position and heading reads,
+    multiplied by ``noise_scale`` (0 gives the exact state, e.g. for evaluation).
     """
     position_key, angle_key = jax.random.split(noise_key)
     robot_xy = simulation.robots[..., :2]
@@ -36,13 +38,13 @@ def build_agent_features(
     ball_xy = simulation.ball[:2]
     robot_xy = robot_xy + jax.random.normal(
         position_key, robot_xy.shape, dtype=jnp.float32
-    ) * _POSITION_NOISE
+    ) * _POSITION_NOISE * noise_scale
     ball_xy = ball_xy + jax.random.normal(
         jax.random.fold_in(position_key, 1), ball_xy.shape, dtype=jnp.float32
-    ) * _POSITION_NOISE
+    ) * _POSITION_NOISE * noise_scale
     robot_theta = robot_theta + jax.random.normal(
         angle_key, robot_theta.shape, dtype=jnp.float32
-    ) * _ANGLE_NOISE
+    ) * _ANGLE_NOISE * noise_scale
 
     features_by_team = []
     for team in range(config.N_TEAMS):

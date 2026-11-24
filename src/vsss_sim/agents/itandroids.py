@@ -72,7 +72,18 @@ def _worker(conn, factory: AgentFactory) -> None:
 class ITAndroidsPool:
     """``num_envs`` strategy agents stepped in parallel from batched JAX state."""
 
-    def __init__(self, num_envs: int, factory: AgentFactory, timeout: float = 60.0):
+    def __init__(
+        self,
+        num_envs: int,
+        factory: AgentFactory,
+        timeout: float = 60.0,
+        match_geometry: bool = True,
+    ):
+        """``match_geometry`` converts the agent's wheel speeds, computed for its own
+        robot (wheel radius and wheel distance in ``robot_params``), so that the
+        simulated robot realizes the agent's intended linear *and* angular velocity.
+        With ``False`` only the wheel radius is converted, so the simulated robot
+        (narrower wheelbase) turns faster than the agent intends."""
         if num_envs < 1:
             raise ValueError("num_envs must be at least 1")
         self.num_envs = num_envs
@@ -90,6 +101,10 @@ class ITAndroidsPool:
         params = [self._receive(i, "ready") for i in range(num_envs)]
         self.robot_params: dict[str, float] = params[0]
         self._wheel_radius = float(self.robot_params["wheel_radius"])
+        self._wheel_distance = float(self.robot_params["wheel_distance"])
+        self.match_geometry = match_geometry
+        self.commands_total = 0
+        self.commands_clipped = 0
         self._previous_ball = None
 
     def _receive(self, index: int, expected: str):
@@ -134,8 +149,16 @@ class ITAndroidsPool:
                 )
             )
         wheels = np.stack([self._receive(i, "wheels") for i in range(self.num_envs)])
-        linear = wheels * self._wheel_radius
-        return np.clip(linear / config.ROBOT_MAX_WHEEL_SPEED, -1.0, 1.0).astype(np.float32)
+        linear = wheels * self._wheel_radius  # (B, 3, 2) [left, right] wheel speeds, m/s
+        if self.match_geometry:
+            v = 0.5 * (linear[..., 0] + linear[..., 1])
+            omega = (linear[..., 1] - linear[..., 0]) / self._wheel_distance
+            half = 0.5 * omega * config.ROBOT_WHEELBASE
+            linear = np.stack([v - half, v + half], axis=-1)
+        normalized = linear / config.ROBOT_MAX_WHEEL_SPEED
+        self.commands_total += normalized.size
+        self.commands_clipped += int((np.abs(normalized) > 1.0).sum())
+        return np.clip(normalized, -1.0, 1.0).astype(np.float32)
 
     def close(self) -> None:
         for connection in self._connections:

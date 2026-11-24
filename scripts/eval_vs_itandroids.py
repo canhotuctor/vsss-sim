@@ -54,6 +54,16 @@ def main() -> None:
         "--agent-ratio", type=int, default=6,
         help="ITAndroids steps per policy step (default 6 = 60 Hz for a 10 Hz policy; 1 = old behavior).",
     )
+    parser.add_argument(
+        "--geometry", choices=("match", "radius"), default="match",
+        help="match: keep the agent's intended linear and angular velocity on the simulated robot "
+             "(default); radius: convert only the wheel radius (old behavior).",
+    )
+    parser.add_argument(
+        "--policy-noise", action=argparse.BooleanOptionalAction, default=False,
+        help="Corrupt the learned policy's observations with the training camera noise "
+             "(default off: both teams see the exact state).",
+    )
     parser.add_argument("--out-dir", default=str(REPO / "results" / "itandroids"))
     args = parser.parse_args()
 
@@ -69,6 +79,7 @@ def main() -> None:
         advance_history,
         build_agent_features,
         flatten_history,
+        initialize_history,
     )
     from vsss_sim.envs.jumanji import VSSJumanjiEnv
     from vsss_sim.envs.match_referee import MatchPhase
@@ -123,14 +134,25 @@ def main() -> None:
     step = jax.jit(jax.vmap(lambda s, a, y: env.step(s, a, opponent_action=y)))
     blue_obs = jax.jit(jax.vmap(lambda h: flatten_history(h, sim_config.TEAM_BLUE)))
 
+    noise_scale = 1.0 if args.policy_noise else 0.0
+
+    def features_of(simulation, previous, remaining, key):
+        keys = jax.random.split(key, batch)
+        return jax.vmap(
+            lambda sim, prev, kk: build_agent_features(
+                sim, prev, remaining, kk, entity_ordered_actions=entity_ordered,
+                noise_scale=noise_scale)
+        )(simulation, previous, keys)
+
     @jax.jit
     def advance(history, simulation, previous, remaining, key):
-        keys = jax.random.split(key, batch)
-        features = jax.vmap(
-            lambda sim, prev, kk: build_agent_features(
-                sim, prev, remaining, kk, entity_ordered_actions=entity_ordered)
-        )(simulation, previous, keys)
+        features = features_of(simulation, previous, remaining, key)
         return jax.vmap(lambda h, f: advance_history(h, f, jnp.asarray(True)))(history, features)
+
+    @jax.jit
+    def initial_history(simulation, key):
+        previous = jnp.zeros((batch, 2, sim_config.N_ROBOTS, 2), dtype=jnp.float32)
+        return jax.vmap(initialize_history)(features_of(simulation, previous, jnp.float32(1.0), key))
 
     build = args.vss_build or str(Path(args.vss_root) / "fast" / "build")
     factory = vss_fast_factory(
@@ -141,11 +163,11 @@ def main() -> None:
     trace: list = []
     started = time.time()
     rounds = -(-args.matches // batch)
-    with ITAndroidsPool(batch, factory) as pool:
+    with ITAndroidsPool(batch, factory, match_geometry=args.geometry == "match") as pool:
         for round_index in range(rounds):
             seeds = args.seed + round_index * batch + np.arange(batch, dtype=np.uint32)
             states, _ = reset(jax.vmap(jax.random.PRNGKey)(jnp.asarray(seeds)))
-            history = states.observation_history
+            history = initial_history(states.simulation, jax.random.PRNGKey(10_000 + args.seed + round_index))
             pool.reset()
             previous_score = np.asarray(states.simulation.score)
             base_key = jax.random.PRNGKey(args.seed + round_index)
@@ -182,6 +204,7 @@ def main() -> None:
                     })
             print(f"round {round_index + 1}/{rounds} done ({time.time() - started:.0f}s)", flush=True)
         robot_params = pool.robot_params
+        clip_fraction = pool.commands_clipped / max(pool.commands_total, 1)
 
     scores = np.array([[r["blue_goals"], r["yellow_goals"]] for r in records], dtype=np.int32)
     result = {
@@ -205,6 +228,9 @@ def main() -> None:
             "num_envs": batch,
             "agent_ratio": ratio,
             "agent_hz": cfg.control_rate_hz * ratio,
+            "agent_geometry": args.geometry,
+            "agent_command_clip_fraction": clip_fraction,
+            "policy_observation_noise": bool(args.policy_noise),
             "wall_seconds": time.time() - started,
         },
     }
