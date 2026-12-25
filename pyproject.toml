@@ -33,6 +33,7 @@ stoix  = [
 ]
 "jax-rl" = [
     "jumanji>=1.0",
+    "dm-tree>=0.1.8",  # imported by jumanji but not always declared by it
     "optax>=0.2",
     "flax>=0.10",
     "chex>=0.1.85",
