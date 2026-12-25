@@ -68,8 +68,13 @@ class PPOConfig:
     symmetry_augmentation: str = "none"
     curriculum_replay_fraction: float = 0.0
     curriculum_buffer_size: int = 1024
+    # "learnability": u(1-u) of the batch-normalized return; "random": i.i.d. uniform
+    # scores (control that keeps the replay mechanism but removes the score's information).
+    curriculum_score: str = "learnability"
 
     def __post_init__(self) -> None:
+        if self.curriculum_score not in ("learnability", "random"):
+            raise ValueError("curriculum_score must be 'learnability' or 'random'")
         if self.symmetry_augmentation not in ("none", "mirror", "full"):
             raise ValueError("symmetry_augmentation must be 'none', 'mirror', or 'full'")
         if self.symmetry_augmentation != "none" and self.mirror_augmentation:
@@ -1361,6 +1366,11 @@ class PPO:
                 returns = jnp.mean(returns, axis=-1)
             returns = returns.reshape(-1)
             score, curriculum_return_min, curriculum_return_max = _curriculum_scores(returns, valid)
+            if self.config.curriculum_score == "random":
+                # Extra split only on this path, so the learnability RNG stream is unchanged.
+                score_key, kept_key = jax.random.split(rollout_runner.key)
+                rollout_runner = rollout_runner._replace(key=kept_key)
+                score = jnp.where(valid, jax.random.uniform(score_key, score.shape), 0.0)
             keys = trajectory.level_key.reshape((-1, 2))
             capacity = self.config.curriculum_buffer_size
             # Pad so top_k also works for short rollout batches.

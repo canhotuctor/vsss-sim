@@ -104,6 +104,7 @@ class ExperimentConfig:
     init_mode: str = "kickoff"
     curriculum_replay_fraction: float = 0.0
     curriculum_buffer_size: int = 1024
+    curriculum_score: str = "learnability"
     reward_profile: str = RewardProfile.DEFAULT.value
     referee_mode: str = RefereeMode.FULL.value
     policy_architecture: str = "joint"
@@ -260,6 +261,7 @@ class ExperimentConfig:
             symmetry_augmentation=self.symmetry_augmentation,
             curriculum_replay_fraction=self.curriculum_replay_fraction,
             curriculum_buffer_size=self.curriculum_buffer_size,
+            curriculum_score=self.curriculum_score,
         )
 
     @classmethod

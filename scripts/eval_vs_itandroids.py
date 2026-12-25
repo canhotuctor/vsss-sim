@@ -244,7 +244,8 @@ def main() -> None:
         )
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / f"{cfg.experiment_name}_g{generation}_agent{round(cfg.control_rate_hz * ratio)}hz_seed{args.seed}.json"
+    run_name = cfg.experiment_name + (f"_l{args.lineage:02d}" if cfg.num_lineages > 1 else "")
+    target = out_dir / f"{run_name}_g{generation}_agent{round(cfg.control_rate_hz * ratio)}hz_seed{args.seed}.json"
     if target.exists():
         raise FileExistsError(f"refusing to overwrite {target}")
     target.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")

@@ -39,3 +39,7 @@ runs/
 
 # Cursor
 .cursor/
+
+# Training outputs (snapshots stay off git; see scripts/paper/README.md)
+outputs/
+packed*/
