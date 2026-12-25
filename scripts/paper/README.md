@@ -21,7 +21,7 @@ algorithm. The GPU is filled by batching more independent lineages in one proces
 ```bash
 git fetch origin && git switch paper/cros-experiments
 python -m venv .venv && source .venv/bin/activate
-python -m pip install -e '.[jax-rl]' && python -m pip install -U "jax[cuda12]"
+python -m pip install -e '.[jax-rl,cuda]'   # RTX 50xx needs a recent jax (0.5+)
 python scripts/check_gpu.py
 ```
 
